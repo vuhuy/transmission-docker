@@ -1,0 +1,125 @@
+name: build
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  push:
+    branches: [main]
+    paths: [Dockerfile, .github/workflows/build.yml]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Push a new image even if nothing changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build
+
+env:
+  KEEP: 20
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["26.04"]
+    env:
+      UBUNTU: ${{ matrix.ubuntu }}
+      FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/transmission" >> "$GITHUB_ENV"
+
+          docker pull -q "ubuntu:$UBUNTU"
+          base=$(docker inspect -f '{{index .RepoDigests 0}}' "ubuntu:$UBUNTU")
+          echo "BASE_DIGEST=${base#*@}" >> "$GITHUB_ENV"
+
+          docker build --no-cache \
+            --build-arg BASE_IMAGE="$base" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.base.name="docker.io/library/ubuntu:$UBUNTU" \
+            --label org.opencontainers.image.base.digest="${base#*@}" \
+            -t candidate .
+
+      - name: Compare with published image
+        id: compare
+        run: |
+          packages() {
+            docker run --rm --entrypoint dpkg-query "$1" -W -f='${Package} ${Version} ${Architecture}\n' | sort
+          }
+
+          packages candidate > new.txt
+          if docker pull -q "$IMAGE:$UBUNTU"; then
+            packages "$IMAGE:$UBUNTU" > old.txt
+            old_base=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "$IMAGE:$UBUNTU")
+          else
+            : > old.txt
+            old_base=none
+          fi
+
+          changed=$FORCE
+          if [ "$old_base" != "$BASE_DIGEST" ]; then
+            echo "Base image changed: $old_base -> $BASE_DIGEST"
+            changed=true
+          fi
+          if ! diff -u old.txt new.txt; then
+            echo "Packages changed"
+            changed=true
+          fi
+          echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Push
+        if: steps.compare.outputs.changed == 'true'
+        run: |
+          for tag in "$UBUNTU-$(date -u +%Y%m%d)" "$UBUNTU"; do
+            docker tag candidate "$IMAGE:$tag"
+            docker push -q "$IMAGE:$tag"
+          done
+
+  keepalive:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Keep scheduled workflow enabled
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+
+  cleanup:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Keep the newest images per Ubuntu version, delete untagged
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          if [ "$(gh api "users/$owner" --jq .type)" = Organization ]; then
+            api="orgs/$owner/packages/container/transmission/versions"
+          else
+            api="users/$owner/packages/container/transmission/versions"
+          fi
+
+          gh api --paginate "$api" --jq '.[]' | jq -rs --argjson keep "$KEEP" '
+            map(. + {major: ((.metadata.container.tags | map(select(test("^[0-9]+\\.[0-9]+-"))) | first // "") | split("-")[0])})
+            | map(select(.metadata.container.tags == []))
+              + (map(select(.major != "")) | group_by(.major) | map(sort_by(.created_at) | reverse | .[$keep:]) | add // [])
+            | .[] | "\(.id) \(.metadata.container.tags | join(","))"
+          ' | while read -r id tags; do
+            echo "Deleting version $id ${tags:-(untagged)}"
+            gh api -X DELETE "$api/$id"
+          done
