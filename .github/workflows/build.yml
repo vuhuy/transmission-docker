@@ -22,6 +22,7 @@ concurrency:
 
 env:
   KEEP: 20
+  PLATFORMS: linux/amd64 linux/arm64
 
 jobs:
   build:
@@ -35,59 +36,64 @@ jobs:
       FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
     steps:
       - uses: actions/checkout@v5
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Build
         run: |
+          set -euo pipefail
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/transmission" >> "$GITHUB_ENV"
 
-          docker pull -q "ubuntu:$UBUNTU"
-          base=$(docker inspect -f '{{index .RepoDigests 0}}' "ubuntu:$UBUNTU")
-          echo "BASE_DIGEST=${base#*@}" >> "$GITHUB_ENV"
+          base_digest=$(docker buildx imagetools inspect "ubuntu:$UBUNTU" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "BASE_DIGEST=$base_digest" >> "$GITHUB_ENV"
 
-          docker build --no-cache \
-            --build-arg BASE_IMAGE="$base" \
-            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label org.opencontainers.image.base.name="docker.io/library/ubuntu:$UBUNTU" \
-            --label org.opencontainers.image.base.digest="${base#*@}" \
-            -t candidate .
+          echo "BUILD_FLAGS=--build-arg BASE_IMAGE=ubuntu:$UBUNTU@$base_digest \
+            --label org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY \
+            --label org.opencontainers.image.base.name=docker.io/library/ubuntu:$UBUNTU \
+            --label org.opencontainers.image.base.digest=$base_digest" >> "$GITHUB_ENV"
 
-      - name: Compare with published image
+      - name: Build and compare with published image
         id: compare
         run: |
+          set -euo pipefail
           packages() {
-            docker run --rm --entrypoint dpkg-query "$1" -W -f='${Package} ${Version} ${Architecture}\n' | sort
+            docker run --rm --platform "$1" --entrypoint dpkg-query "$2" -W -f='${Package} ${Version} ${Architecture}\n' | sort
           }
 
-          packages candidate > new.txt
-          if docker pull -q "$IMAGE:$UBUNTU"; then
-            packages "$IMAGE:$UBUNTU" > old.txt
-            old_base=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "$IMAGE:$UBUNTU")
-          else
-            : > old.txt
-            old_base=none
-          fi
-
           changed=$FORCE
-          if [ "$old_base" != "$BASE_DIGEST" ]; then
-            echo "Base image changed: $old_base -> $BASE_DIGEST"
-            changed=true
-          fi
-          if ! diff -u old.txt new.txt; then
-            echo "Packages changed"
-            changed=true
-          fi
+          for platform in $PLATFORMS; do
+            arch=${platform#*/}
+            docker buildx build $BUILD_FLAGS --no-cache --platform "$platform" --load -t "candidate:$arch" .
+            packages "$platform" "candidate:$arch" > new.txt
+
+            if docker pull -q --platform "$platform" "$IMAGE:$UBUNTU"; then
+              packages "$platform" "$IMAGE:$UBUNTU" > old.txt
+              old_base=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "$IMAGE:$UBUNTU")
+            else
+              : > old.txt
+              old_base=none
+            fi
+
+            if [ "$old_base" != "$BASE_DIGEST" ]; then
+              echo "$arch: base image changed: $old_base -> $BASE_DIGEST"
+              changed=true
+            fi
+            if ! diff -u old.txt new.txt; then
+              echo "$arch: packages changed"
+              changed=true
+            fi
+          done
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
 
       - name: Push
         if: steps.compare.outputs.changed == 'true'
         run: |
-          for tag in "$UBUNTU-$(date -u +%Y%m%d)" "$UBUNTU"; do
-            docker tag candidate "$IMAGE:$tag"
-            docker push -q "$IMAGE:$tag"
-          done
+          docker buildx build $BUILD_FLAGS --platform "${PLATFORMS// /,}" \
+            --provenance=false --sbom=false --push \
+            -t "$IMAGE:$UBUNTU-$(date -u +%Y%m%d)" -t "$IMAGE:$UBUNTU" .
 
   keepalive:
     runs-on: ubuntu-latest
@@ -105,21 +111,41 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - name: Keep the newest images per Ubuntu version, delete untagged
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Delete old and unreferenced versions
         run: |
+          set -euo pipefail
           owner="${GITHUB_REPOSITORY_OWNER,,}"
+          image="ghcr.io/$owner/transmission"
           if [ "$(gh api "users/$owner" --jq .type)" = Organization ]; then
             api="orgs/$owner/packages/container/transmission/versions"
           else
             api="users/$owner/packages/container/transmission/versions"
           fi
 
-          gh api --paginate "$api" --jq '.[]' | jq -rs --argjson keep "$KEEP" '
-            map(. + {major: ((.metadata.container.tags | map(select(test("^[0-9]+\\.[0-9]+-"))) | first // "") | split("-")[0])})
-            | map(select(.metadata.container.tags == []))
-              + (map(select(.major != "")) | group_by(.major) | map(sort_by(.created_at) | reverse | .[$keep:]) | add // [])
-            | .[] | "\(.id) \(.metadata.container.tags | join(","))"
-          ' | while read -r id tags; do
-            echo "Deleting version $id ${tags:-(untagged)}"
+          gh api --paginate "$api" --jq '.[]' | jq -s . > versions.json
+
+          jq -r --argjson keep "$KEEP" '
+            map(select(.metadata.container.tags | any(test("^[0-9]+\\.[0-9]+-"))))
+            | group_by(.metadata.container.tags | map(select(test("^[0-9]+\\.[0-9]+-")))[0] | split("-")[0])
+            | map(sort_by(.created_at) | reverse | .[$keep:][])
+            | .[].id
+          ' versions.json > delete.txt
+
+          jq -r 'map(select(.metadata.container.tags != [])) | .[] | "\(.id) \(.name)"' versions.json \
+            | while read -r id digest; do
+                grep -qx "$id" delete.txt && continue
+                docker buildx imagetools inspect --raw "$image@$digest" | jq -r '.manifests[]?.digest'
+              done > referenced.txt
+
+          jq -r 'map(select(.metadata.container.tags == [])) | .[] | "\(.id) \(.name)"' versions.json \
+            | while read -r id digest; do
+                grep -qx "$digest" referenced.txt || echo "$id" >> delete.txt
+              done
+
+          while read -r id; do
+            echo "Deleting version $id"
             gh api -X DELETE "$api/$id"
-          done
+          done < delete.txt

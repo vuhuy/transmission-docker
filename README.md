@@ -1,8 +1,6 @@
 # transmission-docker
 
-Ubuntu's `transmission-daemon` package in a Docker image. Nothing more.
-
-The image is checked daily and a new one is pushed only when the Ubuntu base image or any installed package changed.
+Ubuntu's `transmission-daemon` package in a Docker image. Nothing more. Images are available for `linux/amd64` and `linux/arm64`. The image is checked daily and a new one is pushed only when the Ubuntu base image or any installed package changed.
 
 ## Tags
 
